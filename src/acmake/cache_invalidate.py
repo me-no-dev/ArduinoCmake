@@ -1,8 +1,21 @@
-"""Invalidate shared object cache when platform or library inputs change (per cache subtree)."""
+"""Invalidate shared object cache when platform or library inputs change (per cache subtree).
+
+The cache is shared by every sketch that resolves to the same FQBN/config subtree.
+Invalidation is deliberately **per translation unit**, not per wipe: a changed
+header removes only the cached objects whose depfile lists it, so a one-line edit
+does not cost a full core + library rebuild.
+
+Content, not mtimes, decides whether an input changed.  A per-file hash cache
+(stamped with size + mtime) avoids re-reading unchanged files, and re-hashes a
+file whose stat changed (``git checkout``, ``touch``, indexers) so that
+mtime-only churn never invalidates anything.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,6 +29,11 @@ from acmake.libraries import (
 from acmake.parse_txt import load_properties_file
 
 _HEADER_SUFFIX = frozenset({".h", ".hh", ".hpp", ".hxx", ".H"})
+
+# Bumped when the stamp layout or hashing rules change.  Older stamps are
+# adopted (or migrated from the legacy ``.acmake_hdr_fp`` digest) without a
+# blanket rebuild.
+_STAMP_VERSION = 2
 
 
 def core_version_for_cache(expanded: dict[str, str], platform_root: Path) -> str:
@@ -31,21 +49,79 @@ def core_version_for_cache(expanded: dict[str, str], platform_root: Path) -> str
     return (raw.get("name") or "unknown").strip() or "unknown"
 
 
-def _fingerprint_headers(paths: list[Path]) -> str:
-    """Stable hash from sorted header paths + mtime + size."""
-    h = hashlib.sha256()
-    for p in paths:
+def _norm(path: Path | str) -> str:
+    """Canonical key for dependency comparison (``/var`` vs ``/private/var``)."""
+    try:
+        return os.path.realpath(str(path))
+    except OSError:
+        return os.path.abspath(str(path))
+
+
+class _FileHashCache:
+    """Content hashes keyed by path, revalidated through size + mtime.
+
+    A touched-but-unchanged file is re-read once, its hash stays the same, and
+    the new stat is recorded: mtime churn never invalidates cached objects.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._data: dict[str, list[int | str]] = {}
+        self._dirty = False
         try:
-            st = p.stat()
-            h.update(str(p.resolve()).encode("utf-8"))
-            h.update(b"\0")
-            h.update(str(st.st_mtime_ns).encode("ascii"))
-            h.update(b"\0")
-            h.update(str(st.st_size).encode("ascii"))
-            h.update(b"\n")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._data = {
+                    str(k): v for k, v in raw.items() if isinstance(v, list) and len(v) == 3
+                }
+        except (OSError, ValueError):
+            self._data = {}
+
+    def sha(self, path: Path) -> str:
+        key = _norm(path)
+        try:
+            st = os.stat(key)
         except OSError:
-            continue
-    return h.hexdigest()
+            self._data.pop(key, None)
+            self._dirty = True
+            return ""
+        entry = self._data.get(key)
+        if entry is not None and entry[0] == st.st_size and entry[1] == st.st_mtime_ns:
+            return str(entry[2])
+        try:
+            digest = hashlib.sha256(Path(key).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+        self._data[key] = [st.st_size, st.st_mtime_ns, digest]
+        self._dirty = True
+        return digest
+
+    def save(self) -> None:
+        if not self._dirty:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(self._data, sort_keys=True), encoding="utf-8")
+            self._dirty = False
+        except OSError:
+            pass
+
+
+def _hash_files(paths: list[Path], hashes: _FileHashCache) -> dict[str, str]:
+    """Manifest ``{canonical path: content sha}`` for *paths*."""
+    out: dict[str, str] = {}
+    for p in paths:
+        digest = hashes.sha(p)
+        if digest:
+            out[_norm(p)] = digest
+    return out
+
+
+def _changed_files(old: Mapping[str, str], new: Mapping[str, str]) -> set[str]:
+    """Paths whose content differs, plus paths added or removed."""
+    changed = {p for p, sha in new.items() if old.get(p) != sha}
+    changed.update(p for p in old if p not in new)
+    return changed
 
 
 def _platform_header_paths(core_path: Path, variant_path: Path) -> list[Path]:
@@ -91,14 +167,30 @@ def _library_cache_input_paths(lib: Library) -> list[Path]:
     return out
 
 
-def _fingerprint_library_cache_inputs(lib: Library) -> str:
-    """Hash install root, ``library.properties``, and **contents** of library sources/headers.
+def _library_meta_digest(lib: Library) -> str:
+    """Hash of everything that can change a compile *command line*.
 
-    Previously the stamp used header mtimes, so indexing tools or a new ``git clone``
-    touching mtimes wiped cached ``.o`` files even when bytes were unchanged. Invalidation
-    now follows source/header **content** plus metadata in ``library.properties`` (version,
-    ``depends=``, ``includes=``, …) and the resolved install path (FQBN cache already scopes
-    the board package / core version).
+    Content lives in the per-file manifest; this digest covers the install path,
+    include roots, and ``library.properties`` (``depends=`` / ``includes=`` /
+    version), all of which can change the ``-I`` set without touching a source.
+    """
+    h = hashlib.sha256()
+    h.update(str(lib.root.resolve()).encode("utf-8"))
+    h.update(b"\0")
+    for ir in sorted({str(p.resolve()) for p in lib.include_roots}):
+        h.update(ir.encode("utf-8"))
+        h.update(b"\0")
+    prop = lib.root / "library.properties"
+    h.update(prop.read_bytes() if prop.is_file() else b"")
+    return h.hexdigest()
+
+
+def _legacy_library_content_fingerprint(lib: Library) -> str:
+    """Pre-v2 content digest, kept solely to migrate existing cache stamps.
+
+    The old stamp hashed the whole install tree on every build.  Migration
+    recomputes it once: equal bytes mean the cached objects are still valid and
+    are adopted without a rebuild.
     """
     h = hashlib.sha256()
     h.update(str(lib.root.resolve()).encode("utf-8"))
@@ -195,12 +287,6 @@ def _build_opt_bytes(build_dir: Path) -> bytes:
         return b""
 
 
-def _platform_header_fingerprint(core_path: Path, variant_path: Path) -> str:
-    """Fingerprint of core + variant headers only (shared across sketches for one FQBN)."""
-    hp = _fingerprint_headers(_platform_header_paths(core_path, variant_path))
-    return hashlib.sha256(hp.encode("ascii")).hexdigest()
-
-
 def _build_opt_fingerprint(build_dir: Path) -> str:
     """SHA-256 hex digest of ``build_opt.h`` **contents** under *build_dir*.
 
@@ -218,20 +304,6 @@ def _wipe_object_dir(o_dir: Path) -> None:
             p.unlink(missing_ok=True)
 
 
-def _wipe_core_variant_and_all_lib_objects(cache_root: Path) -> None:
-    """Remove cached ``.o`` / ``core.a`` for core, variant, and every library bundle."""
-    _wipe_object_dir(cache_root / "core" / "o")
-    ca = cache_root / "core" / "core.a"
-    ca.unlink(missing_ok=True)
-    _wipe_object_dir(cache_root / "variant" / "o")
-    lib_top = cache_root / "lib"
-    if lib_top.is_dir():
-        for bundle in lib_top.iterdir():
-            if bundle.is_dir():
-                _wipe_object_dir(bundle / "o")
-                (bundle / ".acmake_hdr_fp").unlink(missing_ok=True)
-
-
 def _library_bundle_path(cache_root: Path, lib: Library) -> Path:
     """Match ``acmake.build._library_bundle_dir`` (avoid import cycle)."""
     h = hashlib.sha1(str(lib.root.resolve()).encode()).hexdigest()[:12]
@@ -239,17 +311,97 @@ def _library_bundle_path(cache_root: Path, lib: Library) -> Path:
     return cache_root / "lib" / f"{lab}_{h}"
 
 
-def _library_bundle_cache_stamp(lib: Library, build_dir: Path) -> str:
-    """Value stored in ``bundle/.acmake_hdr_fp``: library inputs plus ``build_opt`` **content** digest.
+def _load_stamp(path: Path) -> dict | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("v") != _STAMP_VERSION:
+        return None
+    if not isinstance(raw.get("files"), dict):
+        return None
+    return raw
 
-    The build-opt part is ``_build_opt_fingerprint(build_dir)`` (bytes only). Examples with
-    the same flags text therefore share one stamp even though each sketch has its own path;
-    mtime-only churn on ``build_opt.h`` does not change the digest. Different flag **bytes**
-    still invalidate cached library ``.o`` files as intended.
+
+def _write_stamp(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _object_dirs(cache_root: Path) -> list[Path]:
+    """Every directory that can hold shared cached objects (and their depfiles)."""
+    dirs = [cache_root / "core" / "o", cache_root / "variant" / "o"]
+    lib_top = cache_root / "lib"
+    if lib_top.is_dir():
+        for bundle in sorted(lib_top.iterdir(), key=lambda p: p.name.lower()):
+            if bundle.is_dir():
+                dirs.append(bundle / "o")
+    return [d for d in dirs if d.is_dir()]
+
+
+def _parse_depfile(path: Path) -> list[str]:
+    """Dependency paths from a GCC ``-MMD`` depfile (make syntax, line continuations)."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+    # The rule separator is a colon followed by whitespace.  A Windows drive
+    # colon (``C:\`` / ``C:/``) is followed by a path separator, so it cannot
+    # be mistaken for it.
+    sep = -1
+    for i, c in enumerate(text):
+        if c == ":" and (i + 1 >= len(text) or text[i + 1].isspace()):
+            sep = i
+            break
+    if sep < 0:
+        return []
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = sep + 1
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            cur.append(text[i + 1])
+            i += 2
+            continue
+        if c.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(c)
+        i += 1
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _invalidate_dependents(cache_root: Path, changed: set[str]) -> int:
+    """Delete cached objects whose depfile mentions a changed path.
+
+    This is the cross-library half of the cache: a header owned by library A can
+    be included by objects compiled for library B, so invalidation follows the
+    recorded dependency graph instead of wiping every bundle.
+
+    Returns the number of objects removed.
     """
-    lib_fp = _fingerprint_library_cache_inputs(lib)
-    bo_fp = _build_opt_fingerprint(build_dir)
-    return hashlib.sha256(f"{lib_fp}\0{bo_fp}".encode("ascii")).hexdigest()
+    if not changed:
+        return 0
+    removed = 0
+    for o_dir in _object_dirs(cache_root):
+        for dep_file in o_dir.glob("*.d"):
+            deps = _parse_depfile(dep_file)
+            if not deps:
+                continue
+            if any(_norm(dep) in changed for dep in deps):
+                dep_file.with_suffix(".o").unlink(missing_ok=True)
+                dep_file.unlink(missing_ok=True)
+                removed += 1
+    return removed
 
 
 def maybe_refresh_object_cache(
@@ -260,55 +412,90 @@ def maybe_refresh_object_cache(
     variant_path: Path,
     libraries: list[Library],
 ) -> None:
-    """Drop stale cached ``.o`` / ``core.a`` when platform or library inputs change.
+    """Drop stale cached objects when platform or library inputs change.
 
-    **Platform headers** (core + variant) are fingerprinted under *cache_root* only —
-    they do not depend on which sketch is being built.
+    **Content** drives invalidation, at per-file granularity:
 
-    **``build_opt.h``** and the **platform SDK config** do **not** trigger a global wipe
-    here: ``prepare_build`` chooses *cache_root* using
-    ``FQBN.object_cache_key(..., build_opt_fingerprint=…, sdk_fingerprint=…)``, so different
-    ``build_opt.h`` **bytes** or a regenerated SDK (``sdkconfig`` / ``flags`` — see
-    ``sdk_config_fingerprint``) already live under different
-    ``<temp>/acmake_objcache/<32 hex>/`` subtrees (same inputs → same key, including across
-    sketch ``build/`` paths). This function only reconciles platform-header drift and
-    per-library source digests within that subtree.
+    * platform (core + variant) headers: a changed header deletes only the
+      objects whose depfile lists it;
+    * library sources/headers: same rule, across every bundle (a BLE header
+      invalidates BLEAudio objects that include it);
+    * a library's metadata or the current ``build_opt.h`` bytes: that bundle's
+      compile command may have changed, so the bundle is rebuilt and its
+      dependents are invalidated.
 
-    **Per-library** stamps (``.acmake_hdr_fp`` under each ``lib/…`` bundle) combine the
-    library input digest with ``_build_opt_fingerprint(build_dir)`` (``build_opt.h`` **bytes**
-    only) so callers that reuse one *cache_root* for several ``build_dir`` values (e.g. tests)
-    still invalidate library ``.o`` files when build flags differ. Mtimes-only churn on
-    library sources or on ``build_opt.h`` does not invalidate by itself.
+    ``build_opt.h`` **bytes** and the SDK config still pick a different cache
+    subtree in ``prepare_build`` (see ``FQBN.object_cache_key``); this function
+    additionally guards the case where one caller reuses a *cache_root* for
+    several ``build_dir`` values.
     """
     cache_root.mkdir(parents=True, exist_ok=True)
     stamps = cache_root / ".acmake_stamps"
     stamps.mkdir(parents=True, exist_ok=True)
-    hdr_path = stamps / "platform_hdr_fp"
-    cur_hdr = _platform_header_fingerprint(core_path, variant_path)
-    old_hdr = hdr_path.read_text(encoding="utf-8").strip() if hdr_path.is_file() else None
+    hashes = _FileHashCache(stamps / "file_hashes.json")
+    build_opt = _build_opt_fingerprint(build_dir)
 
-    need_wipe = False
-    if old_hdr is not None and cur_hdr != old_hdr:
-        need_wipe = True
+    # --- Platform headers (core + variant) ---------------------------------
+    hdr_paths = _platform_header_paths(core_path, variant_path)
+    hdr_manifest = _hash_files(hdr_paths, hashes)
+    hdr_stamp = stamps / "platform_hdr.json"
+    old_hdr = _load_stamp(hdr_stamp)
+    if old_hdr is not None:
+        changed = _changed_files(old_hdr["files"], hdr_manifest)
+        _invalidate_dependents(cache_root, changed)
+    # Legacy mtime-based stamp: seed fresh, never trigger a mass wipe.
+    (stamps / "platform_hdr_fp").unlink(missing_ok=True)
+    _write_stamp(hdr_stamp, {"v": _STAMP_VERSION, "files": hdr_manifest})
 
-    if need_wipe:
-        _wipe_core_variant_and_all_lib_objects(cache_root)
-
-    hdr_path.write_text(cur_hdr + "\n", encoding="utf-8")
-
+    # --- Libraries ---------------------------------------------------------
     for lib in libraries:
         bundle = _library_bundle_path(cache_root, lib)
         if not bundle.is_dir():
             continue
-        cur_stamp = _library_bundle_cache_stamp(lib, build_dir)
-        lib_stamp = bundle / ".acmake_hdr_fp"
-        if not lib_stamp.is_file():
-            lib_stamp.write_text(cur_stamp + "\n", encoding="utf-8")
-            continue
-        old_stamp = lib_stamp.read_text(encoding="utf-8").strip()
-        if cur_stamp != old_stamp:
-            _wipe_object_dir(bundle / "o")
-            lib_stamp.write_text(cur_stamp + "\n", encoding="utf-8")
+        meta = _library_meta_digest(lib)
+        files = _hash_files(_library_cache_input_paths(lib), hashes)
+        stamp_path = bundle / ".acmake_stamp.json"
+        legacy_path = bundle / ".acmake_hdr_fp"
+        old = _load_stamp(stamp_path)
+        if old is None:
+            # Migration: the legacy digest hashed content + build_opt.  Equal
+            # means the objects are still valid; a difference means the old
+            # code would have wiped this bundle, so do the same once.
+            if legacy_path.is_file():
+                try:
+                    legacy = legacy_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    legacy = ""
+                current = hashlib.sha256(
+                    f"{_legacy_library_content_fingerprint(lib)}\0{build_opt}".encode("ascii")
+                ).hexdigest()
+                if legacy and legacy != current:
+                    _wipe_object_dir(bundle / "o")
+                    _invalidate_dependents(cache_root, set(files))
+        else:
+            if old.get("meta") != meta or old.get("build_opt") != build_opt:
+                # The compile command itself may differ (include roots / flags):
+                # rebuild this bundle and everything that consumes it.
+                _wipe_object_dir(bundle / "o")
+                _invalidate_dependents(
+                    cache_root, set(files) | {_norm(p) for p in old["files"]}
+                )
+            else:
+                _invalidate_dependents(
+                    cache_root, _changed_files(old["files"], files)
+                )
+        legacy_path.unlink(missing_ok=True)
+        _write_stamp(
+            stamp_path,
+            {
+                "v": _STAMP_VERSION,
+                "meta": meta,
+                "build_opt": build_opt,
+                "files": files,
+            },
+        )
+
+    hashes.save()
 
 
 def clear_entire_object_cache(temp_parent: Path | None = None) -> Path:

@@ -473,10 +473,16 @@ def prepare_build(
                 op = Path(os.path.realpath(op))
             except OSError:
                 op = op.resolve()
-        # Keep .d files under the sketch build dir (CMake/Ninja DEPFILE must stay inside
-        # ``CMAKE_BINARY_DIR``). Cached TU compile lines use ``-MF`` relative to this dir
-        # (see ``cmakegen._argv_set_depfile_mf``) so the rule text is stable across sketches.
-        dp = dep_dir / f"{obj_fn}.d"
+        # Sketch: keep .d files under the sketch build dir (CMake/Ninja DEPFILE must stay
+        # inside ``CMAKE_BINARY_DIR``).
+        # Cached core/variant/lib: keep .d next to the shared ``.o`` so the dependency
+        # list survives a new sketch ``build/`` directory and can drive cache refresh
+        # (``cache_invalidate``) without recompiling everything. GCC already writes the
+        # default ``-MMD`` depfile there when no ``-MF`` is given.
+        if cache_root is not None and kind != "sketch":
+            dp = op.with_suffix(".d")
+        else:
+            dp = dep_dir / f"{obj_fn}.d"
         sources.append(
             SourceObject(
                 source=src.resolve(),

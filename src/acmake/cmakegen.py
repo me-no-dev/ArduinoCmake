@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -395,12 +396,17 @@ def _argv_set_depfile_mf(
     *,
     mf_relative_to: Path | None = None,
 ) -> list[str]:
-    """Force ``-MF`` (and combined ``-MFpath``) so GCC writes the depfile under the build tree.
+    """Set ``-MF`` (adding it when absent) so GCC writes the depfile where we expect.
 
-    For shared-cache compiles (core/variant/lib), *mf_relative_to* is the sketch ``build_dir``:
-    the argument is a **path relative to that directory** so the Ninja rule string does not
-    embed a per-sketch absolute path (which would otherwise change the rule identity for the
-    same cached ``.o`` when another example uses a different ``build/``).
+    Platform recipes commonly carry ``-MMD`` without ``-MF`` (ESP32 does). In that form
+    GCC writes ``<object>.d`` by default and there is no argument to rewrite, so the
+    old rewrite-only implementation silently left Ninja without a ``DEPFILE``. Add the
+    flag in that case: the depfile then follows the object into the shared cache (cached
+    TUs) or ``.acmake_deps/`` (sketch TUs).
+
+    For shared-cache compiles (core/variant/lib), *mf_relative_to* remains supported for
+    callers that want the argument spelled relative to the sketch ``build_dir`` so the
+    Ninja rule string does not embed a per-sketch absolute path.
     """
     dep_abs = dep_path.resolve()
     if mf_relative_to is not None:
@@ -412,19 +418,31 @@ def _argv_set_depfile_mf(
     else:
         dp = str(dep_abs)
     out = list(argv)
+    insert_at = 1
+    has_mf = False
     i = 0
     while i < len(out):
         tok = out[i]
         if tok == "-MF":
+            has_mf = True
             if i + 1 < len(out):
                 out[i + 1] = dp
             i += 2
             continue
         if tok.startswith("-MF") and len(tok) > 3:
+            has_mf = True
             out[i] = "-MF" + dp
             i += 1
             continue
+        if tok in ("-MMD", "-MD"):
+            insert_at = i + 1
         i += 1
+    if not has_mf:
+        # ``-MMD`` may also come from a recipe response file; either way GCC then
+        # defaults the depfile next to the object, so pin it explicitly.
+        text = argv_text_for_depfile_detection(out)
+        if "-MMD" in text or "-MD" in text:
+            out[insert_at:insert_at] = ["-MF", dp]
     return out
 
 
@@ -505,6 +523,42 @@ def _strip_sketch_build_deps_for_shared_lib(
     return _strip_sketch_build_deps_for_shared_cache(plan, so, rsp_deps)
 
 
+def _content_stamp_dep(dep: str, build_dir: Path, stamps_dir: Path) -> str:
+    """Replace a build-owned response file with a content stamp for Ninja.
+
+    Platform hooks recreate/truncate ``file_opts`` (and friends) on every build,
+    which would make a rule that depends on the file re-run forever.  The stamp
+    carries the file's SHA-256 and is rewritten **only when the bytes change**,
+    so mtime churn is ignored while an empty↔non-empty transition (or any other
+    content change) still marks the rule dirty.
+
+    Dependencies outside *build_dir* (SDK flag files, the source) are returned
+    unchanged; a missing file keeps the original path so the build fails loudly
+    instead of silently dropping an input.
+    """
+    p = Path(dep)
+    try:
+        p.resolve().relative_to(build_dir.resolve())
+    except (ValueError, OSError):
+        return dep
+    if not p.is_file():
+        return dep
+    try:
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return dep
+    tag = hashlib.sha1(str(p.resolve()).encode("utf-8")).hexdigest()[:8]
+    stamp = stamps_dir / f"{p.name}.{tag}.sha256"
+    try:
+        stamps_dir.mkdir(parents=True, exist_ok=True)
+        current = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
+        if current != digest:
+            stamp.write_text(digest + "\n", encoding="utf-8")
+    except OSError:
+        return dep
+    return str(stamp)
+
+
 def _emit_depfile(dep_path: Path, argv: list[str]) -> bool:
     """True if Ninja should use DEPFILE for this compile (matches gcc -MF target)."""
     j = argv_text_for_depfile_detection(argv)
@@ -552,11 +606,17 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
         if not argv:
             continue
         argv, stub_deps = resolve_build_dir_at_file_argv(bd, argv)
-        argv = _argv_set_depfile_mf(
-            argv, so.dep_path, mf_relative_to=bd if mtime_cache else None
-        )
+        # Cached TUs put the depfile next to the shared .o (stable across sketches),
+        # so the -MF argument stays absolute and identical for every example.
+        argv = _argv_set_depfile_mf(argv, so.dep_path)
         rsp_deps = stub_deps + collect_at_file_dep_paths(argv)
         rsp_deps = _strip_sketch_build_deps_for_shared_cache(plan, so, rsp_deps)
+        if not mtime_cache:
+            # A rule that depends on the live file_opts would re-run on every build
+            # (platform hooks rewrite it); depend on its content stamp instead.
+            rsp_deps = [
+                _content_stamp_dep(d, bd, bd / ".acmake_deps") for d in rsp_deps
+            ]
         rsp_deps_sorted = sorted(dict.fromkeys(rsp_deps), key=lambda p: str(p).replace("\\", "/"))
         if so.kind == "core":
             argv.insert(1, "-DARDUINO_CORE_BUILD")
@@ -630,6 +690,9 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
     # generated argv when CMakeLists.txt is written.
     link_argv, link_stub = resolve_build_dir_at_file_argv(bd, link_argv, inline=False)
     link_rsp = link_stub + collect_at_file_dep_paths(link_argv)
+    # ``linking.prelink`` rewrites build-owned files (ESP32: link_libs.txt) on every
+    # build; depend on a content stamp so an unchanged library set does not relink.
+    link_rsp = [_content_stamp_dep(d, bd, bd / ".acmake_deps") for d in link_rsp]
     elf_path = plan.elf_path
     assert elf_path is not None
     link_deps = list(other_objs)
@@ -637,7 +700,7 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
         link_deps.append(archive_path)
     link_dep_strs = [_q(p) for p in link_deps if p is not None]
     link_dep_strs.extend(_q(Path(d)) for d in link_rsp)
-    link_dep_strs.sort()
+    link_dep_strs = sorted(dict.fromkeys(link_dep_strs))
 
     lines.append("# link")
     lines.append("add_custom_command(")
