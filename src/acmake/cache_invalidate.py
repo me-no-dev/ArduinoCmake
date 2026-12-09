@@ -154,7 +154,7 @@ def _library_cache_input_paths(lib: Library) -> list[Path]:
         for p in root.rglob("*"):
             if not p.is_file():
                 continue
-            if _is_excluded_lib_scan_path(p):
+            if _is_excluded_lib_scan_path(p, root):
                 continue
             suf = p.suffix.lower()
             if suf not in _LIB_SOURCE_EXTS:
@@ -296,7 +296,16 @@ def _build_opt_fingerprint(build_dir: Path) -> str:
     return hashlib.sha256(_build_opt_bytes(build_dir)).hexdigest()
 
 
+def _wipe_bundle_archives(bundle_dir: Path) -> None:
+    if not bundle_dir.is_dir():
+        return
+    for p in bundle_dir.glob("*.a"):
+        if p.is_file():
+            p.unlink(missing_ok=True)
+
+
 def _wipe_object_dir(o_dir: Path) -> None:
+    _wipe_bundle_archives(o_dir.parent)
     if not o_dir.is_dir():
         return
     for p in o_dir.iterdir():
@@ -365,8 +374,16 @@ def _parse_depfile(path: Path) -> list[str]:
     while i < len(text):
         c = text[i]
         if c == "\\" and i + 1 < len(text):
-            cur.append(text[i + 1])
-            i += 2
+            nxt = text[i + 1]
+            # Make escapes remaining after line-join: ``\\``, ``\ ``, ``\#``.
+            # A backslash followed by a letter is a Windows path separator
+            # (``C:\Users\foo.h``) and must be kept.
+            if nxt in ("\\", " ", "#"):
+                cur.append(nxt)
+                i += 2
+                continue
+            cur.append(c)
+            i += 1
             continue
         if c.isspace():
             if cur:
@@ -393,6 +410,7 @@ def _invalidate_dependents(cache_root: Path, changed: set[str]) -> int:
         return 0
     removed = 0
     for o_dir in _object_dirs(cache_root):
+        dir_dirty = False
         for dep_file in o_dir.glob("*.d"):
             deps = _parse_depfile(dep_file)
             if not deps:
@@ -401,6 +419,9 @@ def _invalidate_dependents(cache_root: Path, changed: set[str]) -> int:
                 dep_file.with_suffix(".o").unlink(missing_ok=True)
                 dep_file.unlink(missing_ok=True)
                 removed += 1
+                dir_dirty = True
+        if dir_dirty:
+            _wipe_bundle_archives(o_dir.parent)
     return removed
 
 
@@ -481,9 +502,11 @@ def maybe_refresh_object_cache(
                     cache_root, set(files) | {_norm(p) for p in old["files"]}
                 )
             else:
-                _invalidate_dependents(
-                    cache_root, _changed_files(old["files"], files)
-                )
+                changed_lib = _changed_files(old["files"], files)
+                if changed_lib:
+                    # A deleted TU has no remaining depfile, so drop any cached <Lib>.a too.
+                    _wipe_bundle_archives(bundle)
+                _invalidate_dependents(cache_root, changed_lib)
         legacy_path.unlink(missing_ok=True)
         _write_stamp(
             stamp_path,

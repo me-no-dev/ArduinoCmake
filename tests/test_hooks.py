@@ -116,7 +116,8 @@ def test_post_and_savehex_phases_separate() -> None:
 
 def test_run_hook_phases_prebuild(tmp_path: Path) -> None:
     marker = tmp_path / "hook_ran"
-    expanded = {"recipe.hooks.prebuild.1.pattern": f"touch {marker}"}
+    # Forward slashes: Git-bash on Windows would otherwise eat ``\U`` in ``touch C:\Users\…``.
+    expanded = {"recipe.hooks.prebuild.1.pattern": f"touch {marker.as_posix()}"}
     run_hook_phases(expanded, tmp_path, ("prebuild",))
     assert marker.is_file()
 

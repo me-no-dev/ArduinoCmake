@@ -20,6 +20,12 @@ class Library:
     depends: tuple[str, ...]
     includes_override: str | None
     version: str | None = None
+    dot_a_linkage: bool = False
+
+    @property
+    def uses_dot_a_linkage(self) -> bool:
+        """True when ``dot_a_linkage=true`` and the library uses the 1.5 ``src/`` layout."""
+        return self.dot_a_linkage and (self.root / "src").is_dir()
 
     @property
     def include_roots(self) -> list[Path]:
@@ -103,6 +109,7 @@ def discover_libraries(library_dirs: list[Path]) -> dict[str, Library]:
             depends = tuple(x.strip() for x in deps_raw.split(",") if x.strip())
             inc = raw.get("includes")
             ver = (raw.get("version") or "").strip() or None
+            dot_a = (raw.get("dot_a_linkage") or "").strip().lower() == "true"
             lib = Library(
                 root=child.resolve(),
                 name=name,
@@ -110,6 +117,7 @@ def discover_libraries(library_dirs: list[Path]) -> dict[str, Library]:
                 depends=depends,
                 includes_override=inc.strip() if inc else None,
                 version=ver,
+                dot_a_linkage=dot_a,
             )
             found[name.lower()] = lib
             found[child.name.lower()] = lib
@@ -224,8 +232,27 @@ def ancestor_library_container_dirs(sketch_dir: Path) -> list[Path]:
     return found
 
 
-def _is_excluded_lib_scan_path(path: Path) -> bool:
-    return any(p in _SKIP_LIB_SUBDIRS for p in path.parts)
+def _is_excluded_lib_scan_path(path: Path, scan_root: Path) -> bool:
+    """True when *path* sits under a skipped subtree of *scan_root*.
+
+    Only directory names **between** *scan_root* and *path* count (``examples/``,
+    ``tmp/``, ``tests/``, …). A host prefix such as ``/tmp/pytest-…`` must not
+    exclude the whole library — that is how Linux CI and Docker installs look.
+    """
+    try:
+        cur = path.resolve().parent
+        stop = scan_root.resolve()
+    except OSError:
+        return False
+    while True:
+        if cur == stop:
+            return False
+        if cur.name in _SKIP_LIB_SUBDIRS:
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
 
 
 def _unique_libraries(by_key: dict[str, Library]) -> list[Library]:
@@ -310,7 +337,7 @@ def _header_stem_to_library(
                     continue
                 if path.suffix.lower() not in _HEADER_SUFFIX_FOR_INDEX:
                     continue
-                if _is_excluded_lib_scan_path(path):
+                if _is_excluded_lib_scan_path(path, root):
                     continue
                 if path.name.lower() in _STANDARD_DOT_H_BASENAMES_LOWER:
                     continue
@@ -361,7 +388,7 @@ def _library_source_candidate_paths(lib: Library) -> list[Path]:
                 continue
             if path.suffix.lower() not in _LIB_SOURCE_EXTS:
                 continue
-            if _is_excluded_lib_scan_path(path):
+            if _is_excluded_lib_scan_path(path, root):
                 continue
             candidates.append(path.resolve())
     candidates.sort(key=lambda p: str(p).replace("\\", "/").lower())

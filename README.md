@@ -111,7 +111,7 @@ Layout (sketch ``.o`` files stay under the sketch build dir):
 
 - ``<temp>/acmake_objcache/<32-hex-key>/core/o/…`` and ``…/core/core.a``
 - ``<temp>/acmake_objcache/<32-hex-key>/variant/o/…``
-- ``<temp>/acmake_objcache/<32-hex-key>/lib/<LibraryName>_<hash>/o/…``
+- ``<temp>/acmake_objcache/<32-hex-key>/lib/<LibraryName>_<hash>/o/…`` (plus ``…/<LibraryFolder>.a`` for 1.5 libraries with ``dot_a_linkage=true``)
 
 **Invalidation (before each compile):** fingerprints under ``<cache>/.acmake_stamps/`` track when to delete cached ``.o`` (Ninja then rebuilds). Invalidation is **per translation unit**: a changed header deletes only the cached objects whose depfile lists it, so editing one file never wipes the core or unrelated libraries.
 

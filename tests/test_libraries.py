@@ -3,6 +3,7 @@ from pathlib import Path
 from acmake.libraries import (
     Library,
     LibraryResolveNote,
+    _is_excluded_lib_scan_path,
     ancestor_library_container_dirs,
     discover_libraries,
     ensure_build_libraries_stub_dirs,
@@ -39,6 +40,41 @@ def test_includes_from_source_skips_multi_segment_sdk_paths() -> None:
         '#include <esp_wifi.h>\n'
     )
     assert includes_from_source(txt) == ["Wire", "esp_wifi"]
+
+
+def test_host_tmp_prefix_does_not_hide_library_headers(tmp_path: Path) -> None:
+    """A library installed under a directory named ``tmp`` (Linux CI: ``/tmp/pytest-…``)
+    must still resolve public headers such as ``BLEDevice.h``."""
+    host = tmp_path / "tmp" / "libraries"
+    ble = host / "BLE"
+    (ble / "src").mkdir(parents=True)
+    (ble / "library.properties").write_text(
+        "name=BLE\narchitectures=*\n", encoding="utf-8"
+    )
+    (ble / "src" / "BLEDevice.h").write_text("#pragma once\n", encoding="utf-8")
+    (ble / "src" / "BLE.cpp").write_text("//\n", encoding="utf-8")
+    sketch = tmp_path / "Sk"
+    sketch.mkdir()
+    (sketch / "Sk.ino").write_text(
+        '#include "BLEDevice.h"\nvoid setup(){}\nvoid loop(){}\n', encoding="utf-8"
+    )
+    libs = resolve_libraries_for_sketch(
+        sketch, '#include "BLEDevice.h"\n', "esp32", [host]
+    )
+    assert len(libs) == 1
+    assert libs[0].name == "BLE"
+
+
+def test_excluded_scan_paths_are_relative_to_library_root(tmp_path: Path) -> None:
+    lib = tmp_path / "tmp" / "Lib"
+    (lib / "src").mkdir(parents=True)
+    (lib / "examples" / "Foo").mkdir(parents=True)
+    src_h = lib / "src" / "Lib.h"
+    example = lib / "examples" / "Foo" / "Foo.ino"
+    src_h.write_text("//\n", encoding="utf-8")
+    example.write_text("//\n", encoding="utf-8")
+    assert not _is_excluded_lib_scan_path(src_h, lib)
+    assert _is_excluded_lib_scan_path(example, lib)
 
 
 def test_freertos_task_h_does_not_resolve_basename_task_library(
