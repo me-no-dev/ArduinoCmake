@@ -1,12 +1,14 @@
-"""Object cache invalidation fingerprints."""
+"""Object cache invalidation fingerprints and per-TU dependency invalidation."""
 
+import hashlib
 import os
 from pathlib import Path
 
 from acmake.cache_invalidate import (
     _build_opt_fingerprint,
+    _legacy_library_content_fingerprint,
     _library_bundle_path,
-    _platform_header_fingerprint,
+    _load_stamp,
     clear_entire_object_cache,
     maybe_refresh_object_cache,
     sdk_config_fingerprint,
@@ -22,6 +24,41 @@ def _make_sdk(root: Path, *, sdkconfig: bytes, defines: bytes) -> Path:
     flags.mkdir(exist_ok=True)
     (flags / "defines").write_bytes(defines)
     return root
+
+
+def _make_lib(root: Path, name: str, *, version: str = "1") -> Library:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "library.properties").write_text(
+        f"name={name}\nversion={version}\narchitectures=*\n", encoding="utf-8"
+    )
+    (root / "src").mkdir(exist_ok=True)
+    return Library(
+        root=root.resolve(),
+        name=name,
+        architectures="*",
+        depends=(),
+        includes_override=None,
+        version=version,
+    )
+
+
+def _add_obj(bundle: Path, name: str, deps: list[Path]) -> Path:
+    """Cached object plus the depfile GCC would have written next to it."""
+    o_dir = bundle / "o"
+    o_dir.mkdir(parents=True, exist_ok=True)
+    obj = o_dir / f"{name}.o"
+    obj.write_bytes(b"o")
+    lines = [f"{obj}: \\"]
+    lines += [f" {d} \\" for d in deps]
+    lines.append("")
+    (o_dir / f"{name}.d").write_text("\n".join(lines), encoding="utf-8")
+    return obj
+
+
+def _refresh(cache: Path, bd: Path, core: Path, var: Path, libs: list[Library]) -> None:
+    maybe_refresh_object_cache(
+        cache, build_dir=bd, core_path=core, variant_path=var, libraries=libs
+    )
 
 
 def test_sdk_config_fingerprint_empty_without_sdk_path() -> None:
@@ -93,22 +130,6 @@ def test_sdk_config_fingerprint_ignores_lib_and_ld(tmp_path: Path) -> None:
     assert before == after
 
 
-def test_platform_header_fingerprint_ignores_build_opt(tmp_path: Path) -> None:
-    core = tmp_path / "core"
-    core.mkdir()
-    var = tmp_path / "variant"
-    var.mkdir()
-    bd1 = tmp_path / "build1"
-    bd1.mkdir()
-    (bd1 / "build_opt.h").write_bytes(b"")
-    bd2 = tmp_path / "build2"
-    bd2.mkdir()
-    (bd2 / "build_opt.h").write_bytes(b"-DFOO\n")
-    assert _platform_header_fingerprint(core, var) == _platform_header_fingerprint(
-        core, var
-    )
-
-
 def test_build_opt_fingerprint_changes_with_bytes(tmp_path: Path) -> None:
     bd = tmp_path / "build"
     bd.mkdir()
@@ -131,459 +152,239 @@ def test_build_opt_fingerprint_same_bytes_different_paths(tmp_path: Path) -> Non
     assert _build_opt_fingerprint(bd1) == _build_opt_fingerprint(bd2)
 
 
-def test_maybe_refresh_build_opt_mtime_only_keeps_lib_cache(tmp_path: Path) -> None:
-    """``build_opt.h`` invalidation is content-based: mtime-only change must not wipe lib .o."""
-    cache = tmp_path / "acmake_objcache" / "k_bo_mtime"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-    bd = tmp_path / "bd_bo_mt"
-    bd.mkdir()
-    (bd / "build_opt.h").write_bytes(b"-DSAME\n")
-    c = tmp_path / "c_bo_mt"
-    c.mkdir()
-    v = tmp_path / "v_bo_mt"
-    v.mkdir()
-    (stamps / "platform_hdr_fp").write_text(
-        _platform_header_fingerprint(c, v) + "\n", encoding="utf-8"
-    )
-
-    lib_root = tmp_path / "BoMtLib"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=BoMtLib\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "BoMtLib.h").write_text("//\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="BoMtLib",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-    )
-    bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "BoMtLib.cpp.o"
-    lo.write_bytes(b"o")
-
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
-
-    opt = bd / "build_opt.h"
-    st = opt.stat()
-    os.utime(opt, (st.st_atime + 800, st.st_mtime + 800))
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
-
-
-def test_maybe_refresh_wipes_core_on_header_change(tmp_path: Path) -> None:
-    cache = tmp_path / "acmake_objcache" / "k"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-    (stamps / "platform_hdr_fp").write_text("old\n", encoding="utf-8")
-
-    bd = tmp_path / "build"
-    bd.mkdir()
-    (bd / "build_opt.h").write_bytes(b"")
-
-    core = tmp_path / "core"
-    core.mkdir()
-    h = core / "X.h"
-    h.write_text("//\n", encoding="utf-8")
-    var = tmp_path / "variant"
-    var.mkdir()
-
-    odir = cache / "core" / "o"
-    odir.mkdir(parents=True)
-    stale = odir / "a.o"
-    stale.write_bytes(b"x")
-
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd,
-        core_path=core,
-        variant_path=var,
-        libraries=[],
-    )
-    assert not stale.is_file()
-
-
-def test_maybe_refresh_lib_only_without_platform_change(tmp_path: Path) -> None:
-    cache = tmp_path / "acmake_objcache" / "k2"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
+def test_platform_header_change_removes_only_dependents(tmp_path: Path) -> None:
+    """Editing one core header must not wipe core.a or unrelated library objects."""
+    cache = tmp_path / "acmake_objcache" / "plat"
     bd = tmp_path / "bd"
     bd.mkdir()
     (bd / "build_opt.h").write_bytes(b"")
-    c = tmp_path / "c"
-    c.mkdir()
-    v = tmp_path / "v"
-    v.mkdir()
-    hdr_fp = _platform_header_fingerprint(c, v)
-    (stamps / "platform_hdr_fp").write_text(hdr_fp + "\n", encoding="utf-8")
+    core = tmp_path / "core"
+    core.mkdir()
+    hdr = core / "X.h"
+    hdr.write_text("// v1\n", encoding="utf-8")
+    var = tmp_path / "variant"
+    var.mkdir()
 
-    lib_root = tmp_path / "Wire"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=Wire\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    hdr = src / "Wire.h"
-    hdr.write_text("//\n", encoding="utf-8")
-
-    lib = Library(
-        root=lib_root.resolve(),
-        name="Wire",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-    )
-
+    lib = _make_lib(tmp_path / "Lib", "Lib")
+    (lib.root / "src" / "Lib.h").write_text("// lib\n", encoding="utf-8")
     bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "Wire.cpp.o"
-    lo.write_bytes(b"o")
 
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd,
-        core_path=c,
-        variant_path=v,
-        libraries=[lib],
-    )
-    assert lo.is_file()
+    core_obj = _add_obj(cache / "core", "core__x.cpp", [hdr])
+    lib_obj = _add_obj(bundle, "lib__a.cpp", [lib.root / "src" / "Lib.h"])
 
-    hdr.write_text("//changed\n", encoding="utf-8")
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd,
-        core_path=c,
-        variant_path=v,
-        libraries=[lib],
-    )
-    assert not lo.is_file()
+    _refresh(cache, bd, core, var, [lib])
+    assert core_obj.is_file() and lib_obj.is_file()
+
+    hdr.write_text("// v2\n", encoding="utf-8")
+    _refresh(cache, bd, core, var, [lib])
+    assert not core_obj.is_file()
+    assert lib_obj.is_file(), "unrelated library object was invalidated"
 
 
-def test_maybe_refresh_lib_ignores_mtime_only_change(tmp_path: Path) -> None:
-    """Library stamp uses file contents, not mtimes — touching headers must not wipe cache."""
-    cache = tmp_path / "acmake_objcache" / "mtime"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-    bd = tmp_path / "bd_mtime"
+def test_platform_header_touch_only_keeps_objects(tmp_path: Path) -> None:
+    """mtime-only churn (touch / checkout / indexer) must not invalidate anything."""
+    cache = tmp_path / "acmake_objcache" / "plat_mtime"
+    bd = tmp_path / "bd"
     bd.mkdir()
     (bd / "build_opt.h").write_bytes(b"")
-    c = tmp_path / "c_mt"
-    c.mkdir()
-    v = tmp_path / "v_mt"
-    v.mkdir()
-    hdr_fp = _platform_header_fingerprint(c, v)
-    (stamps / "platform_hdr_fp").write_text(hdr_fp + "\n", encoding="utf-8")
-
-    lib_root = tmp_path / "ZLib"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=ZLib\nversion=1.0.0\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "ZLib.h").write_text("// stable\n", encoding="utf-8")
-    (src / "ZLib.cpp").write_text("// cpp\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="ZLib",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-        version="1.0.0",
-    )
-    bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "src__ZLib.cpp.o"
-    lo.write_bytes(b"o")
-
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
-    assert (bundle / ".acmake_hdr_fp").is_file()
-
-    st = (src / "ZLib.h").stat()
-    os.utime(src / "ZLib.h", (st.st_atime + 500, st.st_mtime + 500))
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
-
-
-def test_maybe_refresh_second_sketch_build_dir_keeps_lib_cache(tmp_path: Path) -> None:
-    """Same FQBN cache + headers + build_opt: another example's build dir must not wipe libs."""
-    cache = tmp_path / "acmake_objcache" / "k3"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-
-    core = tmp_path / "c"
+    core = tmp_path / "core"
     core.mkdir()
-    (core / "z.h").write_text("//\n", encoding="utf-8")
-    var = tmp_path / "v"
+    hdr = core / "X.h"
+    hdr.write_text("// stable\n", encoding="utf-8")
+    var = tmp_path / "variant"
     var.mkdir()
-    hdr_fp = _platform_header_fingerprint(core, var)
-    (stamps / "platform_hdr_fp").write_text(hdr_fp + "\n", encoding="utf-8")
 
-    lib_root = tmp_path / "Matter"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=Matter\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "Matter.h").write_text("//\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="Matter",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-    )
+    obj = _add_obj(cache / "core" / "o", "core__x.cpp", [hdr])
+    _refresh(cache, bd, core, var, [])
+    assert obj.is_file()
 
-    bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "Matter.cpp.o"
-    lo.write_bytes(b"o")
-
-    bd1 = tmp_path / "ExampleA" / "build"
-    bd1.mkdir(parents=True)
-    (bd1 / "build_opt.h").write_bytes(b"")
-
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd1,
-        core_path=core,
-        variant_path=var,
-        libraries=[lib],
-    )
-    assert lo.is_file()
-
-    bd2 = tmp_path / "ExampleB" / "build"
-    bd2.mkdir(parents=True)
-    (bd2 / "build_opt.h").write_bytes(b"")
-
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd2,
-        core_path=core,
-        variant_path=var,
-        libraries=[lib],
-    )
-    assert lo.is_file()
-
-    st2 = (bd2 / "build_opt.h").stat()
-    os.utime(bd2 / "build_opt.h", (st2.st_atime + 700, st2.st_mtime + 700))
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd2,
-        core_path=core,
-        variant_path=var,
-        libraries=[lib],
-    )
-    assert lo.is_file()
+    st = hdr.stat()
+    os.utime(hdr, (st.st_atime + 500, st.st_mtime + 500))
+    _refresh(cache, bd, core, var, [])
+    assert obj.is_file()
 
 
-def test_maybe_refresh_lib_wiped_when_build_opt_differs_across_build_dirs(
-    tmp_path: Path,
-) -> None:
-    """Shared lib bundle: sketch A empty build_opt then sketch B with flags must drop Lib .o."""
-    cache = tmp_path / "acmake_objcache" / "k_bo_cross"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-
-    core = tmp_path / "c_bo"
+def test_library_header_change_invalidates_cross_library_dependents(tmp_path: Path) -> None:
+    """A header owned by library A must invalidate objects compiled in library B."""
+    cache = tmp_path / "acmake_objcache" / "cross"
+    bd = tmp_path / "bd"
+    bd.mkdir()
+    (bd / "build_opt.h").write_bytes(b"")
+    core = tmp_path / "core"
     core.mkdir()
-    (core / "h.h").write_text("//\n", encoding="utf-8")
-    var = tmp_path / "v_bo"
+    var = tmp_path / "variant"
     var.mkdir()
-    (stamps / "platform_hdr_fp").write_text(
-        _platform_header_fingerprint(core, var) + "\n", encoding="utf-8"
-    )
 
-    lib_root = tmp_path / "SharedLib"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=SharedLib\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "SharedLib.h").write_text("//\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="SharedLib",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-    )
+    lib_a = _make_lib(tmp_path / "A", "A")
+    lib_b = _make_lib(tmp_path / "B", "B")
+    a_hdr = lib_a.root / "src" / "A.h"
+    a_hdr.write_text("// a1\n", encoding="utf-8")
+    b_hdr = lib_b.root / "src" / "B.h"
+    b_hdr.write_text("// b\n", encoding="utf-8")
+
+    bundle_a = _library_bundle_path(cache, lib_a)
+    bundle_b = _library_bundle_path(cache, lib_b)
+    a_obj = _add_obj(bundle_a, "a__a.cpp", [a_hdr])
+    b_on_a = _add_obj(bundle_b, "b__uses_a.cpp", [a_hdr])
+    b_own = _add_obj(bundle_b, "b__own.cpp", [b_hdr])
+
+    _refresh(cache, bd, core, var, [lib_a, lib_b])
+    assert a_obj.is_file() and b_on_a.is_file() and b_own.is_file()
+
+    a_hdr.write_text("// a2\n", encoding="utf-8")
+    _refresh(cache, bd, core, var, [lib_a, lib_b])
+    assert not a_obj.is_file(), "changed header did not rebuild its own library TU"
+    assert not b_on_a.is_file(), "cross-library dependent was left stale"
+    assert b_own.is_file(), "unrelated object in the dependent library was invalidated"
+
+
+def test_library_touch_only_keeps_objects(tmp_path: Path) -> None:
+    cache = tmp_path / "acmake_objcache" / "lib_mtime"
+    bd = tmp_path / "bd"
+    bd.mkdir()
+    (bd / "build_opt.h").write_bytes(b"")
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
+
+    lib = _make_lib(tmp_path / "Touch", "Touch")
+    hdr = lib.root / "src" / "Touch.h"
+    hdr.write_text("// stable\n", encoding="utf-8")
+    bundle = _library_bundle_path(cache, lib)
+    obj = _add_obj(bundle, "touch.cpp", [hdr])
+
+    _refresh(cache, bd, core, var, [lib])
+    assert obj.is_file()
+
+    st = hdr.stat()
+    os.utime(hdr, (st.st_atime + 900, st.st_mtime + 900))
+    _refresh(cache, bd, core, var, [lib])
+    assert obj.is_file()
+
+
+def test_library_metadata_change_wipes_bundle_and_dependents(tmp_path: Path) -> None:
+    """``library.properties`` can change the include set, so its dependents must rebuild."""
+    cache = tmp_path / "acmake_objcache" / "meta"
+    bd = tmp_path / "bd"
+    bd.mkdir()
+    (bd / "build_opt.h").write_bytes(b"")
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
+
+    lib = _make_lib(tmp_path / "Meta", "Meta", version="1")
+    hdr = lib.root / "src" / "Meta.h"
+    hdr.write_text("// m\n", encoding="utf-8")
+    other = _make_lib(tmp_path / "Other", "Other")
+    other_hdr = other.root / "src" / "Other.h"
+    other_hdr.write_text("// o\n", encoding="utf-8")
 
     bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "SharedLib.cpp.o"
-    lo.write_bytes(b"o")
+    other_bundle = _library_bundle_path(cache, other)
+    own = _add_obj(bundle, "meta.cpp", [hdr])
+    dependent = _add_obj(other_bundle, "other_uses_meta.cpp", [hdr])
 
-    bd_a = tmp_path / "SketchA" / "build"
+    _refresh(cache, bd, core, var, [lib, other])
+    assert own.is_file() and dependent.is_file()
+
+    (lib.root / "library.properties").write_text(
+        "name=Meta\nversion=2\narchitectures=*\ndepends=Other\n", encoding="utf-8"
+    )
+    lib2 = _make_lib(tmp_path / "Meta", "Meta", version="2")
+    _refresh(cache, bd, core, var, [lib2, other])
+    assert not own.is_file()
+    assert not dependent.is_file()
+
+
+def test_build_opt_change_wipes_affected_library_bundle(tmp_path: Path) -> None:
+    """A caller that reuses one cache root for a different build_opt must not mix flags."""
+    cache = tmp_path / "acmake_objcache" / "bo"
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
+
+    lib = _make_lib(tmp_path / "Flags", "Flags")
+    bundle = _library_bundle_path(cache, lib)
+    obj = _add_obj(bundle, "flags.cpp", [lib.root / "src" / "Flags.h"])
+
+    bd_a = tmp_path / "A" / "build"
     bd_a.mkdir(parents=True)
     (bd_a / "build_opt.h").write_bytes(b"")
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd_a,
-        core_path=core,
-        variant_path=var,
-        libraries=[lib],
-    )
-    assert lo.is_file()
+    _refresh(cache, bd_a, core, var, [lib])
+    assert obj.is_file()
 
-    bd_b = tmp_path / "SketchB" / "build"
+    bd_b = tmp_path / "B" / "build"
     bd_b.mkdir(parents=True)
     (bd_b / "build_opt.h").write_bytes(b"-DUSE_LIB_FEATURE\n")
-    maybe_refresh_object_cache(
-        cache,
-        build_dir=bd_b,
-        core_path=core,
-        variant_path=var,
-        libraries=[lib],
-    )
-    assert not lo.is_file()
+    _refresh(cache, bd_b, core, var, [lib])
+    assert not obj.is_file()
 
 
-def test_maybe_refresh_library_properties_change_wipes_lib(tmp_path: Path) -> None:
-    """Editing ``library.properties`` (e.g. version) changes the fingerprint and wipes that lib."""
-    cache = tmp_path / "acmake_objcache" / "k_props"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-    c = tmp_path / "c_pr"
-    c.mkdir()
-    v = tmp_path / "v_pr"
-    v.mkdir()
-    (stamps / "platform_hdr_fp").write_text(
-        _platform_header_fingerprint(c, v) + "\n", encoding="utf-8"
-    )
-    bd = tmp_path / "bd_pr"
+def test_first_run_seeds_without_wipe(tmp_path: Path) -> None:
+    cache = tmp_path / "acmake_objcache" / "seed"
+    bd = tmp_path / "bd"
     bd.mkdir()
     (bd / "build_opt.h").write_bytes(b"")
-
-    lib_root = tmp_path / "PropsLib"
-    lib_root.mkdir()
-    props = lib_root / "library.properties"
-    props.write_text(
-        "name=PropsLib\nversion=1\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "PropsLib.h").write_text("//\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="PropsLib",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-        version="1",
-    )
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
+    lib = _make_lib(tmp_path / "Seed", "Seed")
     bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "x.o"
-    lo.write_bytes(b"o")
+    obj = _add_obj(bundle, "seed.cpp", [lib.root / "src" / "Seed.h"])
 
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
-
-    props.write_text(
-        "name=PropsLib\nversion=2\narchitectures=*\n", encoding="utf-8"
-    )
-    lib2 = Library(
-        root=lib_root.resolve(),
-        name="PropsLib",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-        version="2",
-    )
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib2]
-    )
-    assert not lo.is_file()
+    _refresh(cache, bd, core, var, [lib])
+    assert obj.is_file()
+    assert _load_stamp(bundle / ".acmake_stamp.json") is not None
 
 
-def test_maybe_refresh_build_opt_change_wipes_libs(tmp_path: Path) -> None:
-    cache = tmp_path / "acmake_objcache" / "k4"
-    cache.mkdir(parents=True)
-    stamps = cache / ".acmake_stamps"
-    stamps.mkdir(parents=True)
-    c = tmp_path / "c2"
-    c.mkdir()
-    v = tmp_path / "v2"
-    v.mkdir()
-    hdr_fp = _platform_header_fingerprint(c, v)
-    (stamps / "platform_hdr_fp").write_text(hdr_fp + "\n", encoding="utf-8")
-
-    bd = tmp_path / "one_build"
+def test_legacy_stamp_migration_keeps_matching_bundle(tmp_path: Path) -> None:
+    """An existing pre-v2 stamp whose digest still matches must adopt the objects."""
+    cache = tmp_path / "acmake_objcache" / "legacy_ok"
+    bd = tmp_path / "bd"
     bd.mkdir()
     (bd / "build_opt.h").write_bytes(b"")
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
 
-    lib_root = tmp_path / "WiFi"
-    lib_root.mkdir()
-    (lib_root / "library.properties").write_text(
-        "name=WiFi\narchitectures=*\n", encoding="utf-8"
-    )
-    src = lib_root / "src"
-    src.mkdir()
-    (src / "WiFi.h").write_text("//\n", encoding="utf-8")
-    lib = Library(
-        root=lib_root.resolve(),
-        name="WiFi",
-        architectures="*",
-        depends=(),
-        includes_override=None,
-    )
+    lib = _make_lib(tmp_path / "Legacy", "Legacy")
     bundle = _library_bundle_path(cache, lib)
-    bundle.mkdir(parents=True)
-    odir = bundle / "o"
-    odir.mkdir(parents=True)
-    lo = odir / "WiFi.cpp.o"
-    lo.write_bytes(b"o")
+    obj = _add_obj(bundle, "legacy.cpp", [lib.root / "src" / "Legacy.h"])
+    legacy = hashlib.sha256(
+        f"{_legacy_library_content_fingerprint(lib)}\0{_build_opt_fingerprint(bd)}".encode(
+            "ascii"
+        )
+    ).hexdigest()
+    (bundle / ".acmake_hdr_fp").write_text(legacy + "\n", encoding="utf-8")
 
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert lo.is_file()
+    _refresh(cache, bd, core, var, [lib])
+    assert obj.is_file()
+    assert not (bundle / ".acmake_hdr_fp").exists()
+    assert _load_stamp(bundle / ".acmake_stamp.json") is not None
 
-    (bd / "build_opt.h").write_bytes(b"-DUSE_IPV6\n")
-    maybe_refresh_object_cache(
-        cache, build_dir=bd, core_path=c, variant_path=v, libraries=[lib]
-    )
-    assert not lo.is_file()
+
+def test_legacy_stamp_migration_wipes_changed_bundle(tmp_path: Path) -> None:
+    cache = tmp_path / "acmake_objcache" / "legacy_bad"
+    bd = tmp_path / "bd"
+    bd.mkdir()
+    (bd / "build_opt.h").write_bytes(b"")
+    core = tmp_path / "core"
+    core.mkdir()
+    var = tmp_path / "variant"
+    var.mkdir()
+
+    lib = _make_lib(tmp_path / "LegacyBad", "LegacyBad")
+    bundle = _library_bundle_path(cache, lib)
+    obj = _add_obj(bundle, "legacy.cpp", [lib.root / "src" / "LegacyBad.h"])
+    (bundle / ".acmake_hdr_fp").write_text("stale\n", encoding="utf-8")
+
+    _refresh(cache, bd, core, var, [lib])
+    assert not obj.is_file()
 
 
 def test_clear_entire_object_cache_respects_temp_parent(tmp_path: Path) -> None:
