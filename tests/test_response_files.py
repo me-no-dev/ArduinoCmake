@@ -91,9 +91,9 @@ def test_resolve_build_dir_inline_false_keeps_existing_rsp(tmp_path: Path) -> No
 def test_argv_text_for_depfile_peeks_rsp(tmp_path: Path) -> None:
     dep = tmp_path / "out.d"
     rsp = tmp_path / "c.rsp"
-    rsp.write_text(f"-MMD -MF {dep}\n", encoding="utf-8")
+    rsp.write_text(f"-MMD -MF {dep.as_posix()}\n", encoding="utf-8")
     j = argv_text_for_depfile_detection(["g++", f"@{rsp}", "-c", "a.cpp"])
-    assert "-MMD" in j and str(dep) in j
+    assert "-MMD" in j and dep.as_posix() in j
 
 
 def test_expand_at_inline(tmp_path: Path) -> None:
@@ -152,7 +152,7 @@ def test_ensure_stubs_clears_stale_build_opt_when_sketch_has_none(
     b = tmp_path / "shared_build"
     s_with = tmp_path / "SketchWithOpt"
     s_with.mkdir()
-    (s_with / "build_opt.h").write_text("-DUPDATE_SIGN\n", encoding="utf-8")
+    (s_with / "build_opt.h").write_bytes(b"-DUPDATE_SIGN\n")
     s_without = tmp_path / "SketchWithoutOpt"
     s_without.mkdir()
 

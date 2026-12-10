@@ -87,6 +87,8 @@ class BuildPlan:
     eep_path: Path | None = None
     bin_path: Path | None = None
     libraries: list[Library] = field(default_factory=list)
+    # ``lib.root.resolve() -> <Lib>.a`` for 1.5 libraries with ``dot_a_linkage=true`` and >=1 TU.
+    library_archives: dict[Path, Path] = field(default_factory=dict)
     library_resolution_notes: list[LibraryResolveNote] = field(default_factory=list)
     # ``<temp>/acmake_objcache/<object_cache_key>/`` when object cache is on (see prepare_build).
     # *object_cache_key* folds in ``build_opt.h`` bytes so different flags use separate trees.
@@ -505,6 +507,31 @@ def prepare_build(
         if s.resolve() != sketch_cpp.resolve():
             add_src(s.resolve(), "sketch")
 
+    library_archives: dict[Path, Path] = {}
+    for lib in libraries:
+        if not lib.uses_dot_a_linkage:
+            continue
+        lr = lib.root.resolve()
+        has_lib_objs = any(
+            so.kind == "lib" and so.lib is not None and so.lib.root.resolve() == lr
+            for so in sources
+        )
+        if not has_lib_objs:
+            continue
+        lib_ar_name = f"{lib.root.name}.a"
+        if object_cache_dir is not None:
+            lib_bundle = _library_bundle_dir(object_cache_dir, lib)
+            lib_bundle.mkdir(parents=True, exist_ok=True)
+            try:
+                lib_ar_path = Path(os.path.realpath(lib_bundle / lib_ar_name))
+            except OSError:
+                lib_ar_path = (lib_bundle / lib_ar_name).resolve()
+        else:
+            lib_build_dir = build_dir / "libraries" / lib.root.name
+            lib_build_dir.mkdir(parents=True, exist_ok=True)
+            lib_ar_path = lib_build_dir / lib_ar_name
+        library_archives[lr] = lib_ar_path
+
     has_core = any(so.kind == "core" for so in sources)
     if object_cache_dir is not None and has_core:
         core_bundle = object_cache_dir / "core"
@@ -547,6 +574,7 @@ def prepare_build(
         eep_path=eep_path,
         bin_path=bin_path,
         libraries=libraries,
+        library_archives=library_archives,
         library_resolution_notes=resolution_notes,
         object_cache_dir=object_cache_dir,
         platform_header_stems=platform_header_stems,

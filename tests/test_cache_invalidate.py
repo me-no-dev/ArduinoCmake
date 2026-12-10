@@ -9,6 +9,7 @@ from acmake.cache_invalidate import (
     _legacy_library_content_fingerprint,
     _library_bundle_path,
     _load_stamp,
+    _parse_depfile,
     clear_entire_object_cache,
     maybe_refresh_object_cache,
     sdk_config_fingerprint,
@@ -48,8 +49,9 @@ def _add_obj(bundle: Path, name: str, deps: list[Path]) -> Path:
     o_dir.mkdir(parents=True, exist_ok=True)
     obj = o_dir / f"{name}.o"
     obj.write_bytes(b"o")
-    lines = [f"{obj}: \\"]
-    lines += [f" {d} \\" for d in deps]
+    # Forward slashes match GCC ``-MMD`` on every host, including Windows.
+    lines = [f"{obj.as_posix()}: \\"]
+    lines += [f" {d.as_posix()} \\" for d in deps]
     lines.append("")
     (o_dir / f"{name}.d").write_text("\n".join(lines), encoding="utf-8")
     return obj
@@ -59,6 +61,20 @@ def _refresh(cache: Path, bd: Path, core: Path, var: Path, libs: list[Library]) 
     maybe_refresh_object_cache(
         cache, build_dir=bd, core_path=core, variant_path=var, libraries=libs
     )
+
+
+def test_parse_depfile_keeps_windows_drive_paths(tmp_path: Path) -> None:
+    """Backslash path separators must not be treated as Make escape sequences."""
+    dep = tmp_path / "a.cpp.d"
+    dep.write_text(
+        "C:\\cache\\o\\a.cpp.o: C:\\libs\\USB\\src\\USB.h C:\\core\\Arduino.h\n",
+        encoding="utf-8",
+    )
+    deps = _parse_depfile(dep)
+    assert [d.replace("/", "\\") for d in deps] == [
+        r"C:\libs\USB\src\USB.h",
+        r"C:\core\Arduino.h",
+    ]
 
 
 def test_sdk_config_fingerprint_empty_without_sdk_path() -> None:

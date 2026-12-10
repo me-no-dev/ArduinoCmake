@@ -14,6 +14,7 @@ from acmake.cache_compile import should_skip_cached_compile
 
 from acmake.build import (
     BuildPlan,
+    _library_bundle_dir,
     expand_recipe_for_source,
     includes_string_for_cached_lib_compile,
 )
@@ -199,14 +200,49 @@ def _link_combine_template(expanded: dict[str, str]) -> str:
 _LINK_ORDER = {"sketch": 0, "lib": 1, "variant": 2}
 
 
-def link_combine_object_paths(plan: BuildPlan) -> list[Path]:
-    """Non-core object paths ordered for the link line (sketch -> libraries -> variant).
+def resolve_library_archives(plan: BuildPlan) -> dict[Path, Path]:
+    """Ordered ``{lib_root: <Lib>.a}`` for linked ``dot_a_linkage=true`` 1.5 libraries."""
+    configured = {k.resolve(): v for k, v in plan.library_archives.items()}
+    ordered: dict[Path, Path] = {}
+    for so in plan.sources:
+        if so.kind != "lib" or so.lib is None:
+            continue
+        lr = so.lib.root.resolve()
+        if lr in ordered:
+            continue
+        if lr in configured:
+            ordered[lr] = configured[lr]
+        elif so.lib.uses_dot_a_linkage:
+            ar_name = f"{so.lib.root.name}.a"
+            if plan.object_cache_dir is not None:
+                ordered[lr] = _library_bundle_dir(plan.object_cache_dir, so.lib) / ar_name
+            else:
+                ordered[lr] = plan.build_dir / "libraries" / so.lib.root.name / ar_name
+    return ordered
 
-    Arduino-cli uses this order in ``recipe.c.combine.pattern``'s ``{object_files}``.
+
+def link_combine_object_paths(plan: BuildPlan) -> list[Path]:
+    """Non-core link inputs ordered for ``{object_files}`` (sketch -> libraries -> variant).
+
+    Libraries with ``dot_a_linkage=true`` (1.5 ``src/`` layout) emit a single ``<Lib>.a``
+    archive in place of their individual ``.o`` files, matching ``arduino-cli``.
     """
+    lib_archives = resolve_library_archives(plan)
     objs = [so for so in plan.sources if so.kind != "core"]
     objs.sort(key=lambda so: _LINK_ORDER.get(so.kind, 99))
-    return [so.object_path for so in objs]
+    out: list[Path] = []
+    emitted_archives: set[Path] = set()
+    for so in objs:
+        if so.kind == "lib" and so.lib is not None:
+            lr = so.lib.root.resolve()
+            ar_path = lib_archives.get(lr)
+            if ar_path is not None:
+                if lr not in emitted_archives:
+                    emitted_archives.add(lr)
+                    out.append(ar_path)
+                continue
+        out.append(so.object_path)
+    return out
 
 
 def _expand_combine(plan: BuildPlan, other_objs: list[Path]) -> str:
@@ -647,16 +683,53 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
         lines.append(")")
         lines.append("")
 
-    archive_path = plan.archive_path
-    archive_out = ""
-    if archive_path and core_objs:
+    def _resolve_ar_exe() -> str:
         ar_path = (
             plan.expanded.get("compiler.path", "")
             + plan.expanded.get("compiler.ar.cmd", "ar")
         )
         from acmake.properties import expand_template
 
-        ar_exe = expand_template(ar_path, plan.expanded).strip().strip('"')
+        return expand_template(ar_path, plan.expanded).strip().strip('"')
+
+    lib_archives = resolve_library_archives(plan)
+    if lib_archives:
+        ar_exe = _resolve_ar_exe()
+        for lib_root, lib_ar_path in lib_archives.items():
+            lib_ar_objs = [
+                so.object_path
+                for so in plan.sources
+                if so.kind == "lib"
+                and so.lib is not None
+                and so.lib.root.resolve() == lib_root
+            ]
+            if not lib_ar_objs:
+                continue
+            argv = [ar_exe, "rcs", str(lib_ar_path)] + [str(o) for o in lib_ar_objs]
+            lines.append(f"# library archive {lib_ar_path.name} (dot_a_linkage)")
+            lines.append("add_custom_command(")
+            lines.append(f"  OUTPUT {_q(lib_ar_path)}")
+            lines.append(
+                f"  COMMAND ${{CMAKE_COMMAND}} -E rm -f {_cmake_bracket_argument(str(lib_ar_path))}"
+            )
+            lines.extend(_argv_to_cmake_command(argv).splitlines())
+            lines.append(
+                "  DEPENDS "
+                + " ".join(
+                    _q(o)
+                    for o in sorted(
+                        lib_ar_objs, key=lambda p: str(p).replace("\\", "/")
+                    )
+                )
+            )
+            lines.append(f"  WORKING_DIRECTORY {_q(bd)}")
+            lines.append("  VERBATIM")
+            lines.append(")")
+            lines.append("")
+
+    archive_path = plan.archive_path
+    if archive_path and core_objs:
+        ar_exe = _resolve_ar_exe()
         argv = [ar_exe, "rcs", str(archive_path)] + [str(o) for o in core_objs]
         lines.append("# core archive (ar rcs)")
         lines.append("add_custom_command(")
@@ -818,6 +891,8 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
     # (see ``acmake.hooks.BUILD_STAGE_HOOKS``).
     sketch_objs = [so.object_path for so in plan.sources if so.kind == "sketch"]
     library_objs = [so.object_path for so in plan.sources if so.kind == "lib"]
+    library_stage: list[Path] = list(library_objs)
+    library_stage.extend(lib_archives.values())
     core_objs_all = [
         so.object_path for so in plan.sources if so.kind in ("core", "variant")
     ]
@@ -838,7 +913,7 @@ def write_cmake(plan: BuildPlan, cmake_lists_path: Path | None = None) -> Path:
         lines.append("")
 
     _emit_milestone("acmake_sketch_objects", sketch_objs)
-    _emit_milestone("acmake_libraries_objects", library_objs)
+    _emit_milestone("acmake_libraries_objects", library_stage)
     _emit_milestone("acmake_core_objects", core_stage)
     _emit_milestone("acmake_link", [elf_path])
     _emit_milestone("acmake_objcopy", final_paths)
